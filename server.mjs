@@ -891,7 +891,8 @@ async function handleNotesApi(request, response, url) {
   if (url.pathname === "/api/notes/write") {
     const payload = await readJsonBody(request, NOTES_MAX_BODY);
     const result = await queueNotesTask(() => writeNotesVault(payload));
-    sendJson(response, 200, { ok: true, ...result });
+    const git = await notesGitInfo();
+    sendJson(response, 200, { ok: true, ...result, git });
     return;
   }
 

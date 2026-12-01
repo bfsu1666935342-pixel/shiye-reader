@@ -3011,7 +3011,10 @@
     const lastSync = git.lastSync;
     const latest = latestHighlightTime();
     const unpushed = Math.max(0, Number(git.ahead) || 0);
-    const pending = (state.highlights.length > 0 && (!lastSync || (latest && new Date(latest) > new Date(lastSync)))) || unpushed > 0;
+    const dirty = Boolean(git.dirty);
+    const pending = (state.highlights.length > 0 && (!lastSync || (latest && new Date(latest) > new Date(lastSync))))
+      || unpushed > 0
+      || dirty;
     const syncTime = formatSyncTime(lastSync);
 
     let tone = "waiting";
@@ -3145,7 +3148,8 @@
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "写入 notes/ 失败。");
       notesLink.data = { ...(notesLink.data || {}), ...data };
-      notesLink.phase = notesLink.data?.git?.repo === false ? "local" : "ready";
+      notesLink.phase = data.git?.repo ? "ready" : "local";
+      notesLink.checkedAt = Date.now();
       notesLink.message = "";
     } catch (error) {
       notesLink.phase = error instanceof TypeError ? "browser" : "error";
@@ -4433,10 +4437,7 @@
     }
     renderAll();
     applyView();
-    window.setTimeout(async () => {
-      await checkNotesLink();
-      if (state.highlights.length) await writeNotesMirror();
-    }, 700);
+    window.setTimeout(() => checkNotesLink(), 700);
     if (window.__shiyeDemoCleaned) {
       window.__shiyeDemoCleaned = false;
       showToast("旧示例数据已清理", "示例书、演示统计和示例导入内容已经移除。", { icon: "refresh" });
