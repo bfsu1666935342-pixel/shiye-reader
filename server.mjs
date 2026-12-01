@@ -890,6 +890,9 @@ async function handleNotesApi(request, response, url) {
 
   if (url.pathname === "/api/notes/write") {
     const payload = await readJsonBody(request, NOTES_MAX_BODY);
+    if (!payload || !Array.isArray(payload.highlights)) {
+      throw new ApiError(400, "摘录数据格式不正确。");
+    }
     const result = await queueNotesTask(() => writeNotesVault(payload));
     const git = await notesGitInfo();
     sendJson(response, 200, { ok: true, ...result, git });
@@ -898,6 +901,9 @@ async function handleNotesApi(request, response, url) {
 
   if (url.pathname === "/api/notes/sync") {
     const payload = await readJsonBody(request, NOTES_MAX_BODY);
+    if (!payload || !Array.isArray(payload.highlights)) {
+      throw new ApiError(400, "摘录数据格式不正确。");
+    }
     const result = await queueNotesTask(() => syncNotesToGitHub(payload));
     sendJson(response, 200, result);
     return;
