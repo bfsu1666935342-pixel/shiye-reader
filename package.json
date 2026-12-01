@@ -1,8 +1,8 @@
 {
   "name": "shiye-reader",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
-  "description": "拾页 · 能读电子书的阅读档案，支持双语对照与查词",
+  "description": "拾页 · 能读电子书的阅读档案，支持双语对照、查词与摘录同步",
   "type": "module",
   "scripts": {
     "start": "node server.mjs"

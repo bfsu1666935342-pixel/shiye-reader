@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="reader.css">
   <link rel="stylesheet" href="refine.css">
+  <link rel="stylesheet" href="notes.css">
 </head>
 <body>
   <div class="app-shell">
@@ -41,6 +42,11 @@
         <button class="nav-item" type="button" data-view="shelf">
           <span class="nav-icon" data-icon="books" aria-hidden="true"></span>
           <span>我的书架</span>
+        </button>
+        <button class="nav-item" type="button" data-view="notes">
+          <span class="nav-icon" data-icon="quote" aria-hidden="true"></span>
+          <span>摘录</span>
+          <span class="nav-count" id="notes-nav-count" hidden></span>
         </button>
         <button class="nav-item" type="button" data-view="categories">
           <span class="nav-icon" data-icon="layers" aria-hidden="true"></span>
@@ -218,6 +224,45 @@
           <div class="category-grid" id="category-grid"></div>
         </section>
 
+        <section class="view" data-view-panel="notes" aria-labelledby="notes-title">
+          <header class="page-header">
+            <div class="page-title-block">
+              <p class="eyebrow">阅读留痕</p>
+              <h1 class="page-title" id="notes-title">摘录</h1>
+              <p class="page-lede">把值得反复读的句子，从书里单独收出来。</p>
+            </div>
+            <div class="page-actions">
+              <button class="button button--secondary" type="button" data-action="notes-export">
+                <span data-icon="download" aria-hidden="true"></span>
+                导出 Markdown
+              </button>
+              <button class="button button--primary" type="button" data-action="notes-sync">
+                <span data-icon="refresh" aria-hidden="true"></span>
+                同步到 GitHub
+              </button>
+            </div>
+          </header>
+
+          <div class="notes-link-card" id="notes-link-card"></div>
+
+          <div class="notes-toolbar">
+            <label class="search-box notes-search-box">
+              <span class="search-icon" data-icon="search" aria-hidden="true"></span>
+              <input id="notes-search" type="search" placeholder="搜索摘录、笔记或书名" autocomplete="off" aria-label="搜索摘录">
+            </label>
+            <label class="sort-box">
+              <span class="sr-only">按书筛选</span>
+              <select id="notes-book-filter" aria-label="按书筛选">
+                <option value="all">全部书籍</option>
+              </select>
+              <span class="sort-chevron" data-icon="chevron-down" aria-hidden="true"></span>
+            </label>
+            <span class="notes-total" id="notes-total">还没有摘录</span>
+          </div>
+
+          <div id="notes-list"></div>
+        </section>
+
         <section class="view" data-view-panel="translate" aria-labelledby="translate-title">
           <header class="page-header">
             <div class="page-title-block">
@@ -269,6 +314,10 @@
     <button class="mobile-nav-item" type="button" data-view="shelf">
       <span data-icon="books" aria-hidden="true"></span>
       <span>书架</span>
+    </button>
+    <button class="mobile-nav-item" type="button" data-view="notes">
+      <span data-icon="quote" aria-hidden="true"></span>
+      <span>摘录</span>
     </button>
     <button class="mobile-nav-item" type="button" data-view="categories">
       <span data-icon="layers" aria-hidden="true"></span>

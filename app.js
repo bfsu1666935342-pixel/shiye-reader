@@ -15,7 +15,7 @@
   const YEAR = new Date().getFullYear();
   const TODAY = startOfDay(new Date());
   const TODAY_KEY = dateKey(TODAY);
-  const VIEWS = ["overview", "shelf", "categories", "translate", "achievements"];
+  const VIEWS = ["overview", "shelf", "categories", "notes", "translate", "achievements"];
   const MAX_TRANSLATION_CHARS = 8000;
   const MAX_TRANSLATION_UNITS = 60;
   const MONTH_NAMES = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
@@ -47,6 +47,12 @@
     { color: "#5b7b7f", soft: "#e6eff0" },
     { color: "#7c7460", soft: "#eeebe1" },
     { color: "#8f5f58", soft: "#f3e6e3" },
+  ];
+
+  const HIGHLIGHT_COLORS = [
+    { id: "leaf", label: "苔绿" },
+    { id: "sand", label: "沙金" },
+    { id: "ink", label: "墨色" },
   ];
 
   const READING_RANKS = [
@@ -362,6 +368,61 @@
     return activity;
   }
 
+  /* ---------- Highlights ---------- */
+
+  function validColor(color) {
+    return HIGHLIGHT_COLORS.some((entry) => entry.id === color) ? color : "leaf";
+  }
+
+  function normalizeIsoDate(value, fallback) {
+    const time = new Date(value || "").getTime();
+    return Number.isFinite(time) ? new Date(time).toISOString() : fallback;
+  }
+
+  function normalizeHighlight(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = String(raw.id || "").slice(0, 80).trim();
+    const bookId = String(raw.bookId || "").slice(0, 120).trim();
+    const text = String(raw.text || "").replace(/\u0000/g, "").trim().slice(0, 8000);
+    if (!id || !bookId || !text) return null;
+    const segments = (Array.isArray(raw.segments) ? raw.segments : [])
+      .slice(0, 16)
+      .map((segment) => ({
+        blockIndex: clamp(Math.round(Number(segment?.blockIndex) || 0), 0, 200000),
+        start: clamp(Math.round(Number(segment?.start) || 0), 0, 200000),
+        text: String(segment?.text || "").replace(/\u0000/g, "").slice(0, 4000),
+      }))
+      .filter((segment) => segment.text);
+    const now = new Date().toISOString();
+    return {
+      id,
+      bookId,
+      bookTitle: String(raw.bookTitle || "").slice(0, 120).trim(),
+      bookAuthor: String(raw.bookAuthor || "").slice(0, 80).trim(),
+      chapterIndex: clamp(Math.round(Number(raw.chapterIndex) || 0), 0, 100000),
+      chapterTitle: String(raw.chapterTitle || "未命名章节").slice(0, 140).trim() || "未命名章节",
+      segments,
+      text,
+      note: String(raw.note || "").replace(/\u0000/g, "").slice(0, 4000),
+      color: validColor(raw.color),
+      createdAt: normalizeIsoDate(raw.createdAt, now),
+      updatedAt: normalizeIsoDate(raw.updatedAt, now),
+    };
+  }
+
+  function normalizeHighlights(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    return raw
+      .slice(0, 20000)
+      .map(normalizeHighlight)
+      .filter((highlight) => {
+        if (!highlight || seen.has(highlight.id)) return false;
+        seen.add(highlight.id);
+        return true;
+      });
+  }
+
   function seedState() {
     const categories = [
       { id: "literature", name: "文学小说", color: "#66785c", soft: "#e8eee3", icon: "book" },
@@ -378,6 +439,7 @@
       categories,
       books: [],
       activity: {},
+      highlights: [],
       seenAchievements: null,
       seenRankIndex: 0,
       createdAt: new Date().toISOString(),
@@ -465,6 +527,7 @@
       categories,
       books,
       activity,
+      highlights: normalizeHighlights(raw.highlights),
       seenAchievements: Array.isArray(raw.seenAchievements) ? raw.seenAchievements.filter((id) => typeof id === "string") : null,
       seenRankIndex: raw.seenRankIndex === null || raw.seenRankIndex === undefined
         ? null
@@ -559,6 +622,8 @@
     shelfCategory: "all",
     query: "",
     sort: "recent",
+    notesQuery: "",
+    notesBookId: "all",
   };
 
   function createEmptyTranslationState() {
@@ -2488,6 +2553,7 @@
     renderShelf();
     renderDistribution();
     renderCategoryGrid();
+    renderNotes();
     renderTranslateView();
     renderLevelCard();
     renderAchievementGrid();
@@ -2513,6 +2579,7 @@
       overview: "概览",
       shelf: "我的书架",
       categories: "分类书架",
+      notes: "摘录",
       translate: "译读",
       achievements: "阅读成就",
     };
@@ -2531,6 +2598,10 @@
       else history.pushState(null, "", hash);
     }
     applyView({ scroll: scroll && changed });
+    if (view === "notes") {
+      renderNotes();
+      checkNotesLink();
+    }
   }
 
   function prefersReducedMotion() {
@@ -2701,6 +2772,604 @@
     if (celebrate && (newlyUnlocked.length || goalJustReached)) {
       window.setTimeout(triggerConfetti, 280);
     }
+  }
+
+  /* ---------- Highlights, notes view & GitHub sync ---------- */
+
+  const notesLink = {
+    phase: "idle",
+    data: null,
+    message: "",
+    checkedAt: 0,
+    syncing: false,
+    lastResult: null,
+  };
+
+  let notesMirrorTimer = 0;
+  let notesMirrorRunning = false;
+  let notesMirrorQueued = false;
+  let notesCheckPromise = null;
+
+  function getHighlight(highlightId) {
+    return state.highlights.find((highlight) => highlight.id === highlightId) || null;
+  }
+
+  function getHighlights() {
+    return state.highlights;
+  }
+
+  function emitHighlightsChanged(action, highlight) {
+    window.dispatchEvent(new CustomEvent("shiye:highlights-changed", {
+      detail: { action, highlight, id: highlight?.id || "" },
+    }));
+  }
+
+  function addHighlight(input = {}) {
+    const book = getBook(input.bookId);
+    const now = new Date().toISOString();
+    const highlight = normalizeHighlight({
+      ...input,
+      id: input.id || uid("hl"),
+      bookTitle: input.bookTitle || book?.title || "",
+      bookAuthor: input.bookAuthor || book?.author || "",
+      createdAt: input.createdAt || now,
+      updatedAt: now,
+    });
+    if (!highlight) return null;
+    state.highlights.unshift(highlight);
+    persist();
+    renderNotes();
+    scheduleNotesMirror();
+    emitHighlightsChanged("add", highlight);
+    return highlight;
+  }
+
+  function updateHighlight(highlightId, patch = {}) {
+    const highlight = getHighlight(highlightId);
+    if (!highlight) return null;
+    if (typeof patch.note === "string") highlight.note = patch.note.replace(/\u0000/g, "").slice(0, 4000);
+    if (typeof patch.color === "string") highlight.color = validColor(patch.color);
+    highlight.updatedAt = new Date().toISOString();
+    persist();
+    renderNotes();
+    scheduleNotesMirror();
+    emitHighlightsChanged("update", highlight);
+    return highlight;
+  }
+
+  function deleteHighlight(highlightId) {
+    const index = state.highlights.findIndex((highlight) => highlight.id === highlightId);
+    if (index < 0) return false;
+    const [removed] = state.highlights.splice(index, 1);
+    persist();
+    renderNotes();
+    scheduleNotesMirror();
+    emitHighlightsChanged("delete", { ...removed });
+    return true;
+  }
+
+  function highlightBookInfo(highlight) {
+    const book = getBook(highlight.bookId);
+    return {
+      title: book?.title || highlight.bookTitle || "已移出书架的书",
+      author: book?.author || highlight.bookAuthor || "",
+      theme: book?.theme || "forest",
+      missing: !book,
+    };
+  }
+
+  function groupHighlightsByBook(highlights) {
+    const groups = new Map();
+    highlights.forEach((highlight) => {
+      if (!groups.has(highlight.bookId)) {
+        groups.set(highlight.bookId, {
+          bookId: highlight.bookId,
+          info: highlightBookInfo(highlight),
+          items: [],
+        });
+      }
+      groups.get(highlight.bookId).items.push(highlight);
+    });
+    const list = Array.from(groups.values());
+    list.forEach((group) => {
+      group.items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    });
+    list.sort((a, b) => String(b.items[0]?.createdAt || "").localeCompare(String(a.items[0]?.createdAt || "")));
+    return list;
+  }
+
+  function filteredHighlights() {
+    const query = ui.notesQuery.trim().toLocaleLowerCase("zh-CN");
+    return state.highlights.filter((highlight) => {
+      if (ui.notesBookId !== "all" && highlight.bookId !== ui.notesBookId) return false;
+      if (!query) return true;
+      const info = highlightBookInfo(highlight);
+      return [highlight.text, highlight.note, highlight.chapterTitle, info.title, info.author]
+        .join("\n")
+        .toLocaleLowerCase("zh-CN")
+        .includes(query);
+    });
+  }
+
+  function formatHighlightDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    const now = new Date();
+    if (date.getFullYear() !== now.getFullYear()) {
+      return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+    }
+    return `${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+
+  function formatSyncTime(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  }
+
+  function notesPayload() {
+    return {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      books: state.books.map((book) => ({ id: book.id, title: book.title, author: book.author })),
+      highlights: state.highlights,
+    };
+  }
+
+  function notesEmptyMarkup() {
+    return `<div class="notes-empty">
+      <span class="notes-empty-glyph">${icon("quote")}</span>
+      <h2>摘录还空着</h2>
+      <p>打开一本书，选中一段让你停下来的句子，<br>点浮出的「划线」，它就会单独收在这里。</p>
+      <button class="button button--primary" type="button" data-view="shelf">去书架</button>
+    </div>`;
+  }
+
+  function noteItemMarkup(highlight) {
+    const note = highlight.note.trim();
+    const color = HIGHLIGHT_COLORS.find((entry) => entry.id === highlight.color) || HIGHLIGHT_COLORS[0];
+    const id = escapeHTML(highlight.id);
+    return `<li class="note-item note-item--${color.id}" data-highlight-id="${id}">
+      <div class="note-item-body">
+        <blockquote class="note-quote">${escapeHTML(highlight.text)}</blockquote>
+        ${note ? `<p class="note-own"><span class="note-own-label">笔记</span>${escapeHTML(note)}</p>` : ""}
+        <p class="note-meta">
+          <span class="note-chapter">${escapeHTML(highlight.chapterTitle)}</span><i></i>
+          <time datetime="${escapeHTML(highlight.createdAt)}">${formatHighlightDate(highlight.createdAt)}</time><i></i>
+          <span class="note-color-dot note-color-dot--${color.id}" title="${color.label}" aria-label="${color.label}划线"></span>
+        </p>
+      </div>
+      <div class="note-item-tools">
+        <button type="button" class="note-tool" data-action="notes-edit" data-highlight-id="${id}" title="写笔记">${icon("pen")}<span>笔记</span></button>
+        <button type="button" class="note-tool" data-action="notes-open" data-highlight-id="${id}" title="回到原文">${icon("book-open")}<span>原文</span></button>
+        <button type="button" class="note-tool" data-action="notes-copy" data-highlight-id="${id}" title="复制摘录">${icon("copy")}<span>复制</span></button>
+        <button type="button" class="note-tool note-tool--danger" data-action="notes-delete" data-highlight-id="${id}" title="删除摘录">${icon("trash")}<span>删除</span></button>
+      </div>
+    </li>`;
+  }
+
+  function notesGroupMarkup(group) {
+    const info = group.info;
+    const cover = escapeHTML(Array.from(info.title)[0] || "书");
+    return `<article class="notes-group">
+      <header class="notes-group-head">
+        <span class="notes-group-cover notes-group-cover--${escapeHTML(info.theme)}" aria-hidden="true">${cover}</span>
+        <div class="notes-group-title">
+          <h2>《${escapeHTML(info.title)}》</h2>
+          <p>${escapeHTML(info.author || "佚名")} · ${group.items.length} 条摘录${info.missing ? " · 已移出书架" : ""}</p>
+        </div>
+        ${info.missing ? "" : `<button class="notes-group-open" type="button" data-action="notes-open-book" data-book-id="${escapeHTML(group.bookId)}"><span class="notes-group-open-label">打开这本书</span> ${icon("arrow-right")}</button>`}
+      </header>
+      <ol class="notes-items">${group.items.map(noteItemMarkup).join("")}</ol>
+    </article>`;
+  }
+
+  function renderNotesList() {
+    const container = document.getElementById("notes-list");
+    if (!container) return;
+    if (!state.highlights.length) {
+      container.innerHTML = notesEmptyMarkup();
+      return;
+    }
+    const filtered = filteredHighlights();
+    if (!filtered.length) {
+      container.innerHTML = `<div class="notes-empty notes-empty--filter">
+        <span class="notes-empty-glyph">${icon("search")}</span>
+        <h2>没有找到对应的摘录</h2>
+        <p>换一个词，或者把筛选放宽一点。</p>
+        <button class="button button--secondary" type="button" data-action="notes-clear-filter">清除筛选</button>
+      </div>`;
+      return;
+    }
+    container.innerHTML = groupHighlightsByBook(filtered).map(notesGroupMarkup).join("");
+  }
+
+  function renderNotesBookFilter() {
+    const select = document.getElementById("notes-book-filter");
+    if (!select) return;
+    const groups = groupHighlightsByBook(state.highlights);
+    if (ui.notesBookId !== "all" && !groups.some((group) => group.bookId === ui.notesBookId)) {
+      ui.notesBookId = "all";
+    }
+    select.innerHTML = `<option value="all">全部书籍 · ${state.highlights.length} 条</option>${groups
+      .map((group) => `<option value="${escapeHTML(group.bookId)}"${group.bookId === ui.notesBookId ? " selected" : ""}>《${escapeHTML(group.info.title)}》· ${group.items.length} 条</option>`)
+      .join("")}`;
+  }
+
+  function latestHighlightTime() {
+    return state.highlights.reduce((latest, highlight) => (
+      String(highlight.updatedAt) > latest ? String(highlight.updatedAt) : latest
+    ), "");
+  }
+
+  function renderNotesLinkCard() {
+    const card = document.getElementById("notes-link-card");
+    if (!card) return;
+    const git = notesLink.data?.git || {};
+    const files = notesLink.data?.files || [];
+    const lastSync = git.lastSync;
+    const latest = latestHighlightTime();
+    const unpushed = Math.max(0, Number(git.ahead) || 0);
+    const pending = (state.highlights.length > 0 && (!lastSync || (latest && new Date(latest) > new Date(lastSync)))) || unpushed > 0;
+    const syncTime = formatSyncTime(lastSync);
+
+    let tone = "waiting";
+    let title = "正在检查本地笔记库";
+    let description = "稍等一下，看看 notes/ 文件夹有没有准备好。";
+    let actions = "";
+
+    if (notesLink.phase === "browser") {
+      tone = "muted";
+      title = "摘录暂时只在这台电脑的浏览器里";
+      description = "双击桌面的「拾页」启动本地服务后，会自动整理到项目里的 notes/ 文件夹，也才能同步到 GitHub。";
+      actions = `<button type="button" class="notes-link-button" data-action="notes-refresh">重新检测</button>`;
+    } else if (notesLink.phase === "error") {
+      tone = "error";
+      title = "本地笔记库写入没有完成";
+      description = notesLink.message || "请检查 notes/ 文件夹的权限，然后再试一次。";
+      actions = `<button type="button" class="notes-link-button" data-action="notes-refresh">重新检测</button>`;
+    } else if (notesLink.phase === "writing") {
+      tone = "busy";
+      title = notesLink.syncing ? "正在提交并推送到 GitHub" : "正在整理 notes/ 文件夹";
+      description = state.highlights.length
+        ? `正在写入 ${state.highlights.length} 条摘录，稍等片刻。`
+        : "正在整理空白的摘录文件。";
+    } else if (notesLink.phase === "local") {
+      tone = "local";
+      title = "本地笔记库已连接";
+      description = `notes/ 已就绪${files.length ? ` · ${files.length} 个文件` : ""}，但这个文件夹不在 Git 仓库里，暂时只能保存在本地。`;
+      actions = `<button type="button" class="notes-link-button" data-action="notes-open-folder">打开 notes/</button>
+        <button type="button" class="notes-link-button" data-action="notes-refresh">重新检测</button>`;
+    } else if (notesLink.phase === "ready") {
+      tone = pending ? "pending" : "ready";
+      title = unpushed > 0
+        ? "有摘录提交还没有推送"
+        : (pending ? "笔记库就绪，有新的摘录还没同步" : "本地笔记库与 GitHub 已连接");
+      description = `notes/ · ${files.length || 0} 个文件 · ${syncTime ? `上次同步 ${syncTime}` : "还没有同步过"}${git.branch ? ` · ${git.branch} 分支` : ""}${unpushed > 0 ? ` · ${unpushed} 个提交待推送` : ""}`;
+      actions = `<button type="button" class="notes-link-button" data-action="notes-open-folder">打开 notes/</button>
+        <button type="button" class="notes-link-button" data-action="notes-refresh">重新检测</button>`;
+    } else if (notesLink.phase === "checking") {
+      tone = "waiting";
+      title = "正在检查本地笔记库";
+    }
+
+    const result = notesLink.lastResult;
+    const resultLine = result?.commitUrl
+      ? `<a class="notes-link-result" href="${escapeHTML(result.commitUrl)}" target="_blank" rel="noopener noreferrer">最近一次提交 ${escapeHTML(String(result.commit).slice(0, 7))} →</a>`
+      : "";
+
+    card.innerHTML = `<div class="notes-link-card-inner notes-link-card-inner--${tone}">
+      <span class="notes-link-dot" aria-hidden="true"></span>
+      <div class="notes-link-copy">
+        <strong>${escapeHTML(title)}</strong>
+        <p>${escapeHTML(description)}</p>
+        ${resultLine}
+      </div>
+      <div class="notes-link-actions">${actions}</div>
+    </div>`;
+    hydrateIcons(card);
+  }
+
+  function renderNotesCounts() {
+    const total = document.getElementById("notes-total");
+    if (total) total.textContent = state.highlights.length ? `${formatNumber(state.highlights.length)} 条摘录` : "还没有摘录";
+    const navCount = document.getElementById("notes-nav-count");
+    if (navCount) {
+      navCount.textContent = state.highlights.length ? String(state.highlights.length) : "";
+      navCount.hidden = !state.highlights.length;
+    }
+  }
+
+  function renderNotes() {
+    renderNotesCounts();
+    renderNotesBookFilter();
+    renderNotesLinkCard();
+    renderNotesList();
+  }
+
+  async function checkNotesLink({ force = false } = {}) {
+    if (!/^https?:$/.test(location.protocol)) {
+      notesLink.phase = "browser";
+      renderNotesLinkCard();
+      return;
+    }
+    if (notesCheckPromise) return notesCheckPromise;
+    if (!force && notesLink.phase === "ready" && Date.now() - notesLink.checkedAt < 20000) {
+      renderNotesLinkCard();
+      return;
+    }
+    notesLink.phase = "checking";
+    renderNotesLinkCard();
+    notesCheckPromise = (async () => {
+      try {
+        const response = await fetch("/api/notes/status", { cache: "no-store" });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "无法读取笔记库状态。");
+        notesLink.data = data;
+        notesLink.checkedAt = Date.now();
+        notesLink.phase = data.git?.repo ? "ready" : "local";
+      } catch (error) {
+        notesLink.phase = "browser";
+        notesLink.message = error?.message || "";
+      } finally {
+        notesCheckPromise = null;
+        renderNotesLinkCard();
+      }
+    })();
+    return notesCheckPromise;
+  }
+
+  async function writeNotesMirror() {
+    if (!/^https?:$/.test(location.protocol)) {
+      notesLink.phase = "browser";
+      renderNotesLinkCard();
+      return;
+    }
+    if (notesMirrorRunning) {
+      notesMirrorQueued = true;
+      return;
+    }
+    notesMirrorRunning = true;
+    const previousPhase = notesLink.phase;
+    if (previousPhase !== "checking") {
+      notesLink.phase = "writing";
+      renderNotesLinkCard();
+    }
+    try {
+      const response = await fetch("/api/notes/write", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(notesPayload()),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "写入 notes/ 失败。");
+      notesLink.data = { ...(notesLink.data || {}), ...data };
+      notesLink.phase = notesLink.data?.git?.repo === false ? "local" : "ready";
+      notesLink.message = "";
+    } catch (error) {
+      notesLink.phase = error instanceof TypeError ? "browser" : "error";
+      notesLink.message = error?.message || "";
+    } finally {
+      notesMirrorRunning = false;
+      renderNotesLinkCard();
+      if (notesMirrorQueued) {
+        notesMirrorQueued = false;
+        scheduleNotesMirror();
+      }
+    }
+  }
+
+  function scheduleNotesMirror() {
+    window.clearTimeout(notesMirrorTimer);
+    notesMirrorTimer = window.setTimeout(() => {
+      notesMirrorTimer = 0;
+      writeNotesMirror();
+    }, 700);
+  }
+
+  async function syncNotesToGithub() {
+    if (!state.highlights.length) {
+      showToast("还没有摘录", "先读几页，划下第一句，再来同步。", { icon: "quote" });
+      return;
+    }
+    if (notesLink.syncing) return;
+    if (!/^https?:$/.test(location.protocol) || notesLink.phase === "browser") {
+      showToast("本地服务没有运行", "从桌面「拾页」图标打开应用后，再同步到 GitHub。", { icon: "info" });
+      return;
+    }
+    if (notesLink.phase === "local") {
+      showToast("notes/ 不在 Git 仓库里", "摘录已经保存在本地，但这个文件夹暂时无法推送。", { icon: "info" });
+      return;
+    }
+    const remote = notesLink.data?.git?.remote || "当前仓库";
+    const confirmed = window.confirm(
+      `即将把 ${state.highlights.length} 条摘录写入 notes/，提交并推送到 GitHub。\n\n`
+      + `仓库：${remote}\n\n`
+      + "这个仓库是公开的，摘录和笔记的内容也会公开可见。继续同步吗？",
+    );
+    if (!confirmed) return;
+
+    notesLink.syncing = true;
+    notesLink.phase = "writing";
+    notesLink.message = "";
+    renderNotesLinkCard();
+    try {
+      const response = await fetch("/api/notes/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(notesPayload()),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "同步没有完成。");
+      notesLink.data = {
+        ...(notesLink.data || {}),
+        files: data.files,
+        git: {
+          ...(notesLink.data?.git || {}),
+          lastSync: data.lastSync,
+          branch: data.branch,
+          remote: data.remote,
+          webUrl: data.webUrl,
+          ahead: data.ahead ?? 0,
+          dirty: false,
+        },
+      };
+      notesLink.phase = "ready";
+      notesLink.lastResult = data;
+      notesLink.checkedAt = Date.now();
+      renderNotesLinkCard();
+      if (data.changed) {
+        showToast("已经同步到 GitHub", `${data.count} 条摘录 · ${data.books} 本书${data.pushed ? "" : "（只提交到本地仓库）"}`, {
+          icon: "check",
+          duration: 5200,
+        });
+      } else if (data.pushed) {
+        showToast("已经推送之前的摘录", "之前留在本地的那次提交，现在也到 GitHub 了。", { icon: "check", duration: 5200 });
+      } else {
+        showToast("没有新的摘录", "notes/ 与上一次同步没有差别。", { icon: "info" });
+      }
+    } catch (error) {
+      notesLink.phase = "error";
+      notesLink.message = error?.message || "同步没有完成。";
+      renderNotesLinkCard();
+      showToast("同步没有完成", error?.message || "请检查网络后再试。", { icon: "info", duration: 6200 });
+    } finally {
+      notesLink.syncing = false;
+    }
+  }
+
+  async function openNotesFolder() {
+    try {
+      const response = await fetch("/api/notes/open", { method: "POST" });
+      if (!response.ok) throw new Error("没有打开文件夹。");
+    } catch {
+      showToast("没能打开 notes/ 文件夹", "可以手动打开项目目录里的 notes 文件夹。", { icon: "info" });
+    }
+  }
+
+  function exportNotesMarkdown() {
+    if (!state.highlights.length) {
+      showToast("还没有摘录", "先划下第一句，再来导出。", { icon: "quote" });
+      return;
+    }
+    const lines = [
+      "# 拾页 · 读书摘录",
+      "",
+      `导出时间：${formatSyncTime(new Date())} · 共 ${state.highlights.length} 条`,
+      "",
+    ];
+    groupHighlightsByBook(state.highlights).forEach((group) => {
+      lines.push(`## 《${group.info.title}》`, "", `${group.info.author || "佚名"} · ${group.items.length} 条摘录`, "");
+      const byChapter = new Map();
+      group.items.forEach((highlight) => {
+        if (!byChapter.has(highlight.chapterIndex)) byChapter.set(highlight.chapterIndex, []);
+        byChapter.get(highlight.chapterIndex).push(highlight);
+      });
+      Array.from(byChapter.entries())
+        .sort((a, b) => a[0] - b[0])
+        .forEach(([, items]) => {
+          lines.push(`### ${items[0]?.chapterTitle || "未命名章节"}`, "");
+          items
+            .slice()
+            .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
+            .forEach((highlight) => {
+              highlight.text.split(/\r?\n/).forEach((line) => lines.push(`> ${line}`));
+              lines.push("");
+              if (highlight.note) lines.push(`**笔记**：${highlight.note.replace(/\r?\n/g, " ")}`, "");
+              lines.push(`*${formatHighlightDate(highlight.createdAt)}*`, "");
+            });
+        });
+      lines.push("---", "");
+    });
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `拾页摘录-${dateKey(new Date())}.md`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("摘录已导出", "一份 Markdown，可以放进任何笔记软件。", { icon: "download" });
+  }
+
+  function openHighlightDialog(highlightId) {
+    const highlight = getHighlight(highlightId);
+    if (!highlight) return;
+    const book = highlightBookInfo(highlight);
+    const body = `<form class="dialog-form highlight-form" id="highlight-form" data-highlight-id="${escapeHTML(highlight.id)}">
+      <blockquote class="highlight-quote">${escapeHTML(highlight.text)}</blockquote>
+      <div class="field">
+        <label for="highlight-note">写一句自己的想法</label>
+        <textarea class="input highlight-note-input" id="highlight-note" name="note" rows="5" maxlength="4000" placeholder="这句话让你想到什么？" autofocus>${escapeHTML(highlight.note)}</textarea>
+        <span class="field-hint">${escapeHTML(book.title)} · ${escapeHTML(highlight.chapterTitle)}</span>
+      </div>
+      <div class="field">
+        <span class="field-label">划线颜色</span>
+        <div class="highlight-color-options">
+          ${HIGHLIGHT_COLORS.map((color) => `<label class="highlight-color-choice">
+            <input type="radio" name="highlightColor" value="${color.id}" ${color.id === highlight.color ? "checked" : ""}>
+            <i class="highlight-color-swatch highlight-color-swatch--${color.id}"></i>
+            <span>${color.label}</span>
+          </label>`).join("")}
+        </div>
+      </div>
+      <div class="form-actions highlight-form-actions">
+        <button class="button button--secondary button--danger-text" type="button" data-action="notes-delete" data-highlight-id="${escapeHTML(highlight.id)}">删除摘录</button>
+        <span class="highlight-form-spacer"></span>
+        <button class="button button--secondary" type="button" data-close>取消</button>
+        <button class="button button--primary" type="submit">保存</button>
+      </div>
+    </form>`;
+    openOverlay({
+      markup: dialogShell({ title: "摘录笔记", description: "给这句话留一行自己的注解。", body }),
+      focusSelector: "#highlight-note",
+    });
+  }
+
+  function handleHighlightFormSubmit(form) {
+    const highlightId = form.dataset.highlightId;
+    const note = form.querySelector("#highlight-note")?.value || "";
+    const color = form.querySelector('input[name="highlightColor"]:checked')?.value || "leaf";
+    const updated = updateHighlight(highlightId, { note, color });
+    if (!updated) return;
+    closeOverlay();
+    showToast(note.trim() ? "笔记已保存" : "摘录已更新", note.trim() ? "这句话旁边多了一行你的话。" : "颜色与摘录已经更新。", { icon: "check" });
+  }
+
+  function openHighlightInReader(highlightId) {
+    const highlight = getHighlight(highlightId);
+    if (!highlight) return;
+    if (!getBook(highlight.bookId)) {
+      showToast("这本书已经移出书架", "摘录还留在这里，但原文已经打不开了。", { icon: "info" });
+      return;
+    }
+    if (!window.ShiyeReader?.openHighlight) {
+      showToast("阅读器还没有准备好", "刷新页面后再试一次。", { icon: "info" });
+      return;
+    }
+    window.ShiyeReader.openHighlight(highlightId);
+  }
+
+  function openNotesView(bookId = null) {
+    ui.notesQuery = "";
+    ui.notesBookId = bookId || "all";
+    const searchInput = document.getElementById("notes-search");
+    if (searchInput) searchInput.value = "";
+    navigate("notes");
+    renderNotes();
+    checkNotesLink({ force: true });
+  }
+
+  async function copyHighlight(highlightId) {
+    const highlight = getHighlight(highlightId);
+    if (!highlight) return;
+    const text = highlight.note.trim()
+      ? `${highlight.text}\n\n笔记：${highlight.note.trim()}`
+      : highlight.text;
+    const copied = await copyText(text);
+    showToast(copied ? "摘录已复制" : "复制失败", copied ? "可以直接粘贴到别处。" : "请手动选中文字复制。", { icon: copied ? "copy" : "info" });
   }
 
   /* ---------- Modal markup ---------- */
@@ -3369,6 +4038,12 @@
       return state;
     },
     getBook: (bookId) => getBook(bookId),
+    getHighlight,
+    getHighlights,
+    addHighlight,
+    updateHighlight,
+    deleteHighlight,
+    openNotesView,
     get categories() {
       return state.categories.map((category) => ({ id: category.id, name: category.name, color: category.color }));
     },
@@ -3431,6 +4106,73 @@
           navigate("shelf");
           window.setTimeout(() => document.getElementById("shelf-search")?.focus(), 220);
           return;
+        case "notes-export":
+          exportNotesMarkdown();
+          return;
+        case "notes-sync":
+          syncNotesToGithub();
+          return;
+        case "notes-refresh":
+          checkNotesLink({ force: true });
+          return;
+        case "notes-open-folder":
+          openNotesFolder();
+          return;
+        case "notes-open-book": {
+          const bookId = actionTrigger.dataset.bookId;
+          if (bookId && window.ShiyeReader?.open) window.ShiyeReader.open(bookId);
+          return;
+        }
+        case "notes-clear-filter": {
+          ui.notesQuery = "";
+          ui.notesBookId = "all";
+          const searchInput = document.getElementById("notes-search");
+          if (searchInput) searchInput.value = "";
+          renderNotes();
+          return;
+        }
+        case "notes-edit": {
+          const highlightId = actionTrigger.dataset.highlightId
+            || actionTrigger.closest("[data-highlight-id]")?.dataset.highlightId;
+          if (highlightId) openHighlightDialog(highlightId);
+          return;
+        }
+        case "notes-open": {
+          const highlightId = actionTrigger.dataset.highlightId
+            || actionTrigger.closest("[data-highlight-id]")?.dataset.highlightId;
+          if (highlightId) openHighlightInReader(highlightId);
+          return;
+        }
+        case "notes-copy": {
+          const highlightId = actionTrigger.dataset.highlightId
+            || actionTrigger.closest("[data-highlight-id]")?.dataset.highlightId;
+          if (highlightId) copyHighlight(highlightId);
+          return;
+        }
+        case "notes-delete": {
+          const highlightId = actionTrigger.dataset.highlightId
+            || actionTrigger.closest("[data-highlight-id]")?.dataset.highlightId;
+          if (!highlightId) return;
+          if (actionTrigger.dataset.confirm === "1") {
+            const removed = deleteHighlight(highlightId);
+            closeOverlay();
+            if (removed) {
+              showToast("摘录已删除", "这句话已经从摘录里拿掉了。", { icon: "trash" });
+            }
+            return;
+          }
+          actionTrigger.dataset.confirm = "1";
+          actionTrigger.classList.add("is-confirming");
+          const originalMarkup = actionTrigger.innerHTML;
+          actionTrigger.textContent = "再次点击，确认删除";
+          window.setTimeout(() => {
+            if (!actionTrigger.isConnected) return;
+            actionTrigger.dataset.confirm = "";
+            actionTrigger.classList.remove("is-confirming");
+            actionTrigger.innerHTML = originalMarkup;
+          }, 4000);
+          return;
+        }
         case "view-reading":
           ui.shelfStatus = "reading";
           ui.shelfCategory = "all";
@@ -3584,6 +4326,9 @@
     } else if (form.id === "settings-form") {
       event.preventDefault();
       handleSettingsFormSubmit(form);
+    } else if (form.id === "highlight-form") {
+      event.preventDefault();
+      handleHighlightFormSubmit(form);
     } else if (form.id === "dictionary-form") {
       event.preventDefault();
       const input = form.querySelector("#dictionary-input");
@@ -3596,6 +4341,9 @@
       ui.query = event.target.value;
       renderShelfMeta();
       renderBookGrid();
+    } else if (event.target.id === "notes-search") {
+      ui.notesQuery = event.target.value;
+      renderNotesList();
     } else if (event.target.id === "book-progress-range") {
       updateProgressOutput();
     } else if (event.target.closest("#book-form")) {
@@ -3618,7 +4366,10 @@
   }
 
   function onDocumentChange(event) {
-    if (event.target.id === "shelf-sort") {
+    if (event.target.id === "notes-book-filter") {
+      ui.notesBookId = event.target.value || "all";
+      renderNotesList();
+    } else if (event.target.id === "shelf-sort") {
       ui.sort = event.target.value;
       renderBookGrid();
     } else if (event.target.id === "translate-from" || event.target.id === "translate-to") {
@@ -3682,6 +4433,10 @@
     }
     renderAll();
     applyView();
+    window.setTimeout(async () => {
+      await checkNotesLink();
+      if (state.highlights.length) await writeNotesMirror();
+    }, 700);
     if (window.__shiyeDemoCleaned) {
       window.__shiyeDemoCleaned = false;
       showToast("旧示例数据已清理", "示例书、演示统计和示例导入内容已经移除。", { icon: "refresh" });

@@ -1,7 +1,10 @@
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
-import { exec } from "node:child_process";
-import { extname, resolve, sep } from "node:path";
+import { closeSync, openSync } from "node:fs";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { exec, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /* ---------- Local app ---------- */
@@ -21,6 +24,7 @@ const MIME = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".json": "application/json; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".epub": "application/epub+zip",
   ".ico": "image/x-icon",
@@ -54,12 +58,12 @@ function sendJson(response, status, payload) {
   response.end(body);
 }
 
-async function readJsonBody(request) {
+async function readJsonBody(request, maxBytes = 64 * 1024) {
   let size = 0;
   const chunks = [];
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 64 * 1024) throw new ApiError(413, "请求内容过大。");
+    if (size > maxBytes) throw new ApiError(413, "请求内容过大。");
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
@@ -364,12 +368,23 @@ async function handleDefine(request, response) {
 
 async function handleApiRequest(request, response) {
   const url = new URL(request.url, APP_URL);
-  if (request.method !== "POST") {
-    sendJson(response, 405, { error: "仅支持 POST 请求。" });
-    return;
-  }
 
   try {
+    if (url.pathname.startsWith("/api/notes/")) {
+      try {
+        await handleNotesApi(request, response, url);
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(500, `笔记库处理失败：${error.message || "未知错误"}`);
+      }
+      return;
+    }
+
+    if (request.method !== "POST") {
+      sendJson(response, 405, { error: "仅支持 POST 请求。" });
+      return;
+    }
+
     if (url.pathname === "/api/translate") {
       await handleTranslate(request, response);
     } else if (url.pathname === "/api/define") {
@@ -382,6 +397,518 @@ async function handleApiRequest(request, response) {
     const message = error instanceof ApiError ? error.message : "服务暂时不可用，请稍后再试。";
     sendJson(response, status, { error: message });
   }
+}
+
+/* ---------- Reading notes vault & GitHub sync ---------- */
+
+const NOTES_DIR = resolve(ROOT, "notes");
+const NOTES_RELATIVE = "notes";
+const NOTES_MAX_BODY = 8 * 1024 * 1024;
+const NOTES_MARKER = "<!-- shiye:vault -->";
+const NOTES_COLORS = new Set(["leaf", "sand", "ink"]);
+
+function cleanText(value, maxLength) {
+  return String(value ?? "").replace(/\u0000/g, "").replace(/\r\n/g, "\n").trim().slice(0, maxLength);
+}
+
+function formatStamp(value = new Date()) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function safeFileBase(title) {
+  return String(title || "未命名")
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[. ]+|[. ]+$/g, "")
+    .slice(0, 48) || "未命名";
+}
+
+function quoteBlock(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  return lines.map((line) => (line.trim() ? `> ${line}` : ">")).join("\n");
+}
+
+function normalizeNotesHighlight(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = cleanText(raw.id, 80);
+  const bookId = cleanText(raw.bookId, 120);
+  if (!id || !bookId) return null;
+  const segments = (Array.isArray(raw.segments) ? raw.segments : [])
+    .slice(0, 16)
+    .map((segment) => ({
+      blockIndex: Math.max(0, Number(segment?.blockIndex) || 0),
+      text: cleanText(segment?.text, 4000),
+    }))
+    .filter((segment) => segment.text);
+  const text = cleanText(raw.text, 8000) || segments.map((segment) => segment.text).join("\n\n");
+  if (!text) return null;
+  return {
+    id,
+    bookId,
+    bookTitle: cleanText(raw.bookTitle, 120),
+    bookAuthor: cleanText(raw.bookAuthor, 80),
+    chapterIndex: Math.max(0, Number(raw.chapterIndex) || 0),
+    chapterTitle: cleanText(raw.chapterTitle, 140) || "未命名章节",
+    segments,
+    text,
+    note: cleanText(raw.note, 4000),
+    color: NOTES_COLORS.has(raw.color) ? raw.color : "leaf",
+    createdAt: cleanText(raw.createdAt, 40) || new Date().toISOString(),
+    updatedAt: cleanText(raw.updatedAt, 40) || new Date().toISOString(),
+  };
+}
+
+function buildNotesVault(payload = {}) {
+  const bookMap = new Map();
+  for (const rawBook of Array.isArray(payload.books) ? payload.books : []) {
+    const id = cleanText(rawBook?.id, 120);
+    if (!id) continue;
+    bookMap.set(id, {
+      id,
+      title: cleanText(rawBook.title, 120) || "未命名",
+      author: cleanText(rawBook.author, 80) || "佚名",
+    });
+  }
+
+  const highlights = (Array.isArray(payload.highlights) ? payload.highlights : [])
+    .slice(0, 20000)
+    .map(normalizeNotesHighlight)
+    .filter(Boolean);
+
+  const groups = new Map();
+  for (const highlight of highlights) {
+    if (!groups.has(highlight.bookId)) {
+      const book = bookMap.get(highlight.bookId);
+      groups.set(highlight.bookId, {
+        book: book || {
+          id: highlight.bookId,
+          title: highlight.bookTitle || "已移出书架的书",
+          author: highlight.bookAuthor || "",
+        },
+        highlights: [],
+      });
+    }
+    groups.get(highlight.bookId).highlights.push(highlight);
+  }
+
+  const usedNames = new Set(["index.md"]);
+  const files = new Map();
+  const summary = [];
+  const generatedAt = new Date();
+
+  for (const group of groups.values()) {
+    group.highlights.sort((a, b) => (
+      a.chapterIndex - b.chapterIndex
+      || String(a.createdAt).localeCompare(String(b.createdAt))
+    ));
+    const base = safeFileBase(group.book.title);
+    let fileName = `${base}.md`;
+    let suffix = 2;
+    while (usedNames.has(fileName.toLocaleLowerCase())) {
+      fileName = `${base}-${suffix}.md`;
+      suffix += 1;
+    }
+    usedNames.add(fileName.toLocaleLowerCase());
+
+    const latest = group.highlights.reduce(
+      (value, highlight) => (String(highlight.updatedAt) > value ? String(highlight.updatedAt) : value),
+      String(group.highlights[0]?.updatedAt || ""),
+    );
+    const lines = [
+      NOTES_MARKER,
+      `# 《${group.book.title}》`,
+      "",
+      `作者：${group.book.author || "佚名"} · 共 ${group.highlights.length} 条摘录  `,
+      `最后更新：${formatStamp(latest || generatedAt)}`,
+      "",
+      "---",
+      "",
+    ];
+
+    const byChapter = new Map();
+    for (const highlight of group.highlights) {
+      if (!byChapter.has(highlight.chapterIndex)) byChapter.set(highlight.chapterIndex, []);
+      byChapter.get(highlight.chapterIndex).push(highlight);
+    }
+
+    for (const [chapterIndex, chapterHighlights] of Array.from(byChapter.entries()).sort((a, b) => a[0] - b[0])) {
+      const chapterTitle = chapterHighlights[0]?.chapterTitle || `第 ${chapterIndex + 1} 章`;
+      lines.push(`## ${String(chapterIndex + 1).padStart(2, "0")} · ${chapterTitle}`, "");
+      for (const highlight of chapterHighlights) {
+        lines.push(quoteBlock(highlight.text), "");
+        if (highlight.note) {
+          lines.push("**笔记**", "", highlight.note, "");
+        }
+        lines.push(`*${formatStamp(highlight.createdAt)}*`, "", "---", "");
+      }
+    }
+
+    files.set(fileName, `${lines.join("\n").trimEnd()}\n`);
+    summary.push({
+      fileName,
+      title: group.book.title,
+      author: group.book.author || "佚名",
+      count: group.highlights.length,
+      latest,
+    });
+  }
+
+  summary.sort((a, b) => String(b.latest).localeCompare(String(a.latest)));
+
+  const latestOverall = highlights.reduce(
+    (value, highlight) => (String(highlight.updatedAt) > value ? String(highlight.updatedAt) : value),
+    "",
+  );
+  const indexLines = [
+    NOTES_MARKER,
+    "# 拾页 · 读书摘录",
+    "",
+    `共 ${summary.length} 本书 · ${highlights.length} 条摘录  `,
+    `最后更新：${formatStamp(latestOverall || generatedAt)}`,
+    "",
+    "| 书名 | 作者 | 摘录 |",
+    "| --- | --- | --- |",
+  ];
+  for (const item of summary) {
+    const safeTitle = item.title.replace(/\|/g, "\\|").replace(/([\[\]])/g, "\\$1");
+    const safeAuthor = String(item.author).replace(/\|/g, "\\|");
+    indexLines.push(`| [《${safeTitle}》](<./${item.fileName}>) | ${safeAuthor} | ${item.count} |`);
+  }
+  indexLines.push("", "> 这些文件由拾页在本地生成。划线与笔记以浏览器里的数据为准，每次同步都会重新整理这里。", "");
+  files.set("index.md", `${indexLines.join("\n").trimEnd()}\n`);
+
+  return {
+    files,
+    count: highlights.length,
+    books: summary.length,
+    summary,
+    generatedAt,
+  };
+}
+
+async function readGeneratedNotesFiles() {
+  try {
+    const entries = await readdir(NOTES_DIR, { withFileTypes: true });
+    const names = entries
+      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"))
+      .map((entry) => entry.name);
+    const generated = [];
+    for (const name of names) {
+      try {
+        const head = (await readFile(join(NOTES_DIR, name), "utf8")).slice(0, 120);
+        if (head.includes(NOTES_MARKER)) generated.push(name);
+      } catch {
+        // A file that vanished between readdir and read can be ignored.
+      }
+    }
+    return { names, generated };
+  } catch {
+    return { names: [], generated: [] };
+  }
+}
+
+async function writeNotesVault(payload) {
+  const vault = buildNotesVault(payload);
+  await mkdir(NOTES_DIR, { recursive: true });
+
+  const existing = await readGeneratedNotesFiles();
+  const keep = new Set(vault.files.keys());
+  for (const name of existing.generated) {
+    if (!keep.has(name)) {
+      try {
+        await unlink(join(NOTES_DIR, name));
+      } catch {
+        // Stale file cleanup is best effort.
+      }
+    }
+  }
+
+  for (const [name, content] of vault.files) {
+    await writeFile(join(NOTES_DIR, name), content, "utf8");
+  }
+
+  return {
+    dir: NOTES_DIR,
+    relative: NOTES_RELATIVE,
+    files: Array.from(vault.files.keys()),
+    count: vault.count,
+    books: vault.books,
+    summary: vault.summary,
+    generatedAt: vault.generatedAt.toISOString(),
+  };
+}
+
+let notesQueue = Promise.resolve();
+function queueNotesTask(task) {
+  const next = notesQueue.then(task, task);
+  notesQueue = next.catch(() => {});
+  return next;
+}
+
+async function runGit(args, timeout = 120000) {
+  const token = randomUUID();
+  const stdoutPath = join(tmpdir(), `shiye-git-${token}.out`);
+  const stderrPath = join(tmpdir(), `shiye-git-${token}.err`);
+  const stdoutFd = openSync(stdoutPath, "w");
+  const stderrFd = openSync(stderrPath, "w");
+  let exitCode = 0;
+
+  try {
+    exitCode = await new Promise((resolvePromise, rejectPromise) => {
+      let child;
+      try {
+        child = spawn("git", ["-C", ROOT, ...args], {
+          windowsHide: true,
+          stdio: ["ignore", stdoutFd, stderrFd],
+        });
+      } catch (error) {
+        rejectPromise(error);
+        return;
+      }
+      const timer = setTimeout(() => {
+        child.kill();
+        rejectPromise(new Error("Git 命令超时。"));
+      }, timeout);
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        rejectPromise(error);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolvePromise(code ?? 1);
+      });
+    });
+  } finally {
+    closeSync(stdoutFd);
+    closeSync(stderrFd);
+  }
+
+  let stdout = "";
+  let stderr = "";
+  try {
+    stdout = await readFile(stdoutPath, "utf8");
+    stderr = await readFile(stderrPath, "utf8");
+  } catch {
+    // Output files are diagnostic only.
+  }
+  unlink(stdoutPath).catch(() => {});
+  unlink(stderrPath).catch(() => {});
+
+  if (exitCode !== 0) {
+    const detail = String(stderr || stdout || "").trim();
+    const message = detail.split(/\r?\n/).filter(Boolean).slice(-6).join("\n") || "Git 命令执行失败。";
+    const error = new Error(message);
+    error.exitCode = exitCode;
+    throw error;
+  }
+  return stdout;
+}
+
+function githubWebUrl(remote) {
+  const value = String(remote || "").trim();
+  let match = value.match(/^git@github\.com:(.+?)(?:\.git)?$/i);
+  if (match) return `https://github.com/${match[1].replace(/\.git$/i, "")}`;
+  match = value.match(/^https?:\/\/github\.com\/(.+?)(?:\.git)?$/i);
+  if (match) return `https://github.com/${match[1].replace(/\.git$/i, "")}`;
+  match = value.match(/^ssh:\/\/git@github\.com\/(.+?)(?:\.git)?$/i);
+  if (match) return `https://github.com/${match[1].replace(/\.git$/i, "")}`;
+  return "";
+}
+
+async function notesGitInfo() {
+  const info = {
+    available: false,
+    repo: false,
+    branch: "",
+    remote: "",
+    webUrl: "",
+    dirty: false,
+    ahead: 0,
+    lastSync: null,
+    error: "",
+  };
+  try {
+    const inside = (await runGit(["rev-parse", "--is-inside-work-tree"], 15000)).trim();
+    info.available = inside === "true";
+    info.repo = info.available;
+  } catch (error) {
+    info.error = error.message;
+    return info;
+  }
+  try {
+    info.branch = (await runGit(["rev-parse", "--abbrev-ref", "HEAD"], 15000)).trim();
+  } catch {
+    info.branch = "";
+  }
+  try {
+    info.remote = (await runGit(["remote", "get-url", "origin"], 15000)).trim();
+    info.webUrl = githubWebUrl(info.remote);
+  } catch {
+    info.remote = "";
+  }
+  try {
+    info.dirty = Boolean((await runGit(["status", "--porcelain", "--", NOTES_RELATIVE], 20000)).trim());
+  } catch {
+    info.dirty = false;
+  }
+  try {
+    const ahead = (await runGit(["rev-list", "--count", "HEAD", "--not", "--remotes", "--", NOTES_RELATIVE], 20000)).trim();
+    info.ahead = Math.max(0, Number(ahead) || 0);
+  } catch {
+    info.ahead = 0;
+  }
+  try {
+    info.lastSync = (await runGit(["log", "-1", "--format=%cI", "--", NOTES_RELATIVE], 20000)).trim() || null;
+  } catch {
+    info.lastSync = null;
+  }
+  return info;
+}
+
+async function notesStatus() {
+  await mkdir(NOTES_DIR, { recursive: true });
+  const { names, generated } = await readGeneratedNotesFiles();
+  const info = await notesGitInfo();
+  return {
+    ok: true,
+    dir: NOTES_DIR,
+    relative: NOTES_RELATIVE,
+    files: names,
+    generatedFiles: generated.length,
+    git: info,
+  };
+}
+
+async function pushCurrentBranch() {
+  let upstream = "";
+  try {
+    upstream = (await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], 15000)).trim();
+  } catch {
+    upstream = "";
+  }
+  if (upstream) await runGit(["push"], 180000);
+  else await runGit(["push", "-u", "origin", "HEAD"], 180000);
+}
+
+async function syncNotesToGitHub(payload) {
+  const written = await writeNotesVault(payload);
+  const info = await notesGitInfo();
+  if (!info.repo) {
+    throw new ApiError(409, "notes 文件夹不在 Git 仓库里，暂时无法同步。");
+  }
+
+  await runGit(["add", "--", NOTES_RELATIVE]);
+  const staged = (await runGit(["diff", "--cached", "--name-only", "--", NOTES_RELATIVE], 30000)).trim();
+  let commit = "";
+  let pushed = false;
+
+  if (staged) {
+    const message = `notes: 收进 ${written.count} 条摘录（${written.books} 本书）`;
+    await runGit(["commit", "-m", message, "--", NOTES_RELATIVE]);
+    commit = (await runGit(["rev-parse", "HEAD"], 15000)).trim();
+    try {
+      await pushCurrentBranch();
+      pushed = true;
+    } catch (error) {
+      throw new ApiError(
+        502,
+        `摘录已经在本地提交（${commit.slice(0, 7)}），但推送到 GitHub 失败：${error.message}`,
+      );
+    }
+  } else {
+    let notesAhead = 0;
+    try {
+      notesAhead = Number((await runGit(["rev-list", "--count", "HEAD", "--not", "--remotes", "--", NOTES_RELATIVE], 30000)).trim()) || 0;
+    } catch {
+      notesAhead = 0;
+    }
+    if (notesAhead > 0) {
+      try {
+        await pushCurrentBranch();
+        pushed = true;
+      } catch (error) {
+        throw new ApiError(502, `有一笔摘录提交还没有推送，这次推送失败了：${error.message}`);
+      }
+    }
+  }
+
+  const after = await notesGitInfo();
+  return {
+    ok: true,
+    changed: Boolean(staged),
+    pushed,
+    commit,
+    branch: after.branch,
+    remote: after.remote,
+    webUrl: after.webUrl,
+    commitUrl: commit && after.webUrl ? `${after.webUrl}/commit/${commit}` : "",
+    count: written.count,
+    books: written.books,
+    files: written.files,
+    ahead: after.ahead,
+    lastSync: after.lastSync,
+  };
+}
+
+async function openNotesFolder() {
+  await mkdir(NOTES_DIR, { recursive: true });
+  const [command, args] = process.platform === "win32"
+    ? ["explorer.exe", [NOTES_DIR]]
+    : process.platform === "darwin"
+      ? ["open", [NOTES_DIR]]
+      : ["xdg-open", [NOTES_DIR]];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: false });
+    child.unref();
+  } catch {
+    // Opening the folder is a convenience; the folder can be opened by hand.
+  }
+}
+
+function assertSameOrigin(request) {
+  const origin = request.headers.origin;
+  if (!origin) return;
+  const allowed = [`http://${HOST}:${PORT}`, `http://localhost:${PORT}`];
+  if (!allowed.includes(origin)) {
+    throw new ApiError(403, "只接受来自拾页本机的请求。");
+  }
+}
+
+async function handleNotesApi(request, response, url) {
+  assertSameOrigin(request);
+
+  if (url.pathname === "/api/notes/status") {
+    if (request.method !== "GET") throw new ApiError(405, "仅支持 GET 请求。");
+    sendJson(response, 200, await notesStatus());
+    return;
+  }
+
+  if (request.method !== "POST") throw new ApiError(405, "仅支持 POST 请求。");
+
+  if (url.pathname === "/api/notes/write") {
+    const payload = await readJsonBody(request, NOTES_MAX_BODY);
+    const result = await queueNotesTask(() => writeNotesVault(payload));
+    sendJson(response, 200, { ok: true, ...result });
+    return;
+  }
+
+  if (url.pathname === "/api/notes/sync") {
+    const payload = await readJsonBody(request, NOTES_MAX_BODY);
+    const result = await queueNotesTask(() => syncNotesToGitHub(payload));
+    sendJson(response, 200, result);
+    return;
+  }
+
+  if (url.pathname === "/api/notes/open") {
+    await openNotesFolder();
+    sendJson(response, 200, { ok: true, dir: NOTES_DIR });
+    return;
+  }
+
+  sendJson(response, 404, { error: "接口不存在。" });
 }
 
 /* ---------- Static server ---------- */

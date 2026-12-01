@@ -22,6 +22,8 @@
   const SESSION_FLUSH_MS = 30 * 1000;
   const SESSION_IDLE_MS = 10 * 60 * 1000;
   const TRANSLATION_BATCH_SIZE = 8;
+  const MAX_HIGHLIGHT_CHARS = 4000;
+  const HIGHLIGHT_COLORS = ["leaf", "sand", "ink"];
   const COVER_THEMES = ["forest", "clay", "ink", "sand", "sky", "plum"];
   const CHAPTER_MARKER_RE = /^(?:第[0-9〇零一二三四五六七八九十百千万两]+[章回节卷部篇集](?:[\s：:、.．-].*)?|(?:chapter|part|book)\s+(?:[0-9ivxlc]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)(?:[\s：:.-].*)?)$/i;
   const SENTENCE_MARKERS = [". ", "! ", "? ", "。", "！", "？", "\n"];
@@ -58,6 +60,9 @@
     "chevron-right": '<path d="m9 6 6 6-6 6"/>',
     info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 10.5v6M12 7.5h.1"/>',
     refresh: '<path d="M20 8.5A8.5 8.5 0 1 0 19.2 16"/><path d="M20 3.5v5h-5"/>',
+    quote: '<path d="M9.2 5.5C6.1 6.7 4.3 9.2 4.3 12.4c0 3.4 1.8 5.6 4.4 5.6 2.1 0 3.6-1.5 3.6-3.6 0-2-1.4-3.4-3.3-3.4-.4 0-.8.1-1 .2.4-1.6 1.7-3.1 3.6-3.9l-2.4-1.8Z"/><path d="M18.8 5.5c-3.1 1.2-4.9 3.7-4.9 6.9 0 3.4 1.8 5.6 4.4 5.6 2.1 0 3.6-1.5 3.6-3.6 0-2-1.4-3.4-3.3-3.4-.4 0-.8.1-1 .2.4-1.6 1.7-3.1 3.6-3.9l-2.4-1.8Z"/>',
+    copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>',
+    trash: '<path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l.7 12.5h9.6L17.5 7M10 10.5v5.5M14 10.5v5.5"/>',
   };
 
   /* ---------- Utilities ---------- */
@@ -894,8 +899,11 @@
     scrollFrame: 0,
     lastFocused: null,
     selectionTool: null,
+    selection: null,
     selectionWord: "",
     selectionContext: "",
+    lastHighlightColor: "leaf",
+    noteEditorId: "",
     wordLookupToken: 0,
     importing: false,
     panel: "",
@@ -926,6 +934,7 @@
           </div>
           <div class="reader-toolbar-right">
             <button class="reader-tool-btn" type="button" data-reader-action="search-book" aria-label="在书中查找" title="在书中查找">${icon("search")}<span class="reader-tool-label">查找</span></button>
+            <button class="reader-tool-btn reader-notes-trigger" type="button" data-reader-action="notes" aria-label="本书摘录" title="本书摘录">${icon("quote")}<span class="reader-tool-label">摘录</span><span class="reader-tool-count" id="reader-notes-count" hidden></span></button>
             <button class="reader-icon-btn reader-word-trigger" type="button" data-reader-action="word-search" aria-label="查词" title="查词"><span class="reader-word-glyph">词</span></button>
             <button class="reader-tool-btn" type="button" data-reader-action="bilingual" aria-pressed="false" title="切换双语对照">${icon("languages")}<span class="reader-tool-label">对照</span></button>
             <button class="reader-icon-btn" type="button" data-reader-action="settings" aria-label="阅读设置" title="阅读设置"><span class="reader-aa" style="font-family: var(--font-serif); font-size: 15px;">Aa</span></button>
@@ -991,6 +1000,37 @@
           </form>
           <div class="reader-word-body" id="reader-word-body"></div>
         </aside>
+        <aside class="reader-drawer reader-drawer--notes" id="reader-notes" aria-label="本书摘录" aria-hidden="true">
+          <div class="reader-drawer-head">
+            <div>
+              <h2>本书摘录</h2>
+              <p id="reader-notes-subtitle">把值得留下的句子收在这里。</p>
+            </div>
+            <button class="reader-icon-btn" type="button" data-reader-action="close-panel" aria-label="关闭摘录">${icon("close")}</button>
+          </div>
+          <div class="reader-notes-list" id="reader-notes-list"></div>
+          <div class="reader-notes-foot">
+            <button type="button" class="reader-notes-all" data-reader-action="all-notes">整理全部摘录 ${icon("arrow-right")}</button>
+          </div>
+        </aside>
+        <div class="reader-note-pop" id="reader-note-pop" role="dialog" aria-label="摘录笔记" hidden>
+          <div class="reader-note-pop-head">
+            <span class="reader-note-pop-kicker">摘录</span>
+            <span class="reader-note-pop-date" id="reader-note-date"></span>
+            <button class="reader-note-pop-close" type="button" data-reader-note="close" aria-label="关闭摘录">${icon("close")}</button>
+          </div>
+          <blockquote class="reader-note-pop-quote" id="reader-note-quote"></blockquote>
+          <textarea class="reader-note-pop-input" id="reader-note-input" rows="3" maxlength="4000" placeholder="写一句自己的想法…" aria-label="摘录笔记"></textarea>
+          <div class="reader-note-pop-foot">
+            <div class="reader-note-colors" role="group" aria-label="划线颜色">
+              <button type="button" class="reader-note-color reader-note-color--leaf" data-reader-note-color="leaf" aria-label="苔绿" title="苔绿"></button>
+              <button type="button" class="reader-note-color reader-note-color--sand" data-reader-note-color="sand" aria-label="沙金" title="沙金"></button>
+              <button type="button" class="reader-note-color reader-note-color--ink" data-reader-note-color="ink" aria-label="墨色" title="墨色"></button>
+            </div>
+            <button type="button" class="reader-note-pop-delete" data-reader-note="delete">删除</button>
+            <button type="button" class="reader-note-pop-save" data-reader-note="save">保存</button>
+          </div>
+        </div>
         <div class="reader-settings" id="reader-settings" hidden>
           <div class="reader-settings-section">
             <div class="reader-settings-label"><span>阅读字号</span><strong id="reader-size-label">18px</strong></div>
@@ -1033,6 +1073,15 @@
       </div>
       <div class="reader-select-tool" id="reader-select-tool" hidden>
         <span class="reader-select-word"></span>
+        <span class="reader-select-count" id="reader-select-count" hidden></span>
+        <span class="reader-select-divider" aria-hidden="true"></span>
+        <span class="reader-select-colors" role="group" aria-label="划线颜色">
+          <button type="button" class="reader-select-swatch reader-select-swatch--leaf" data-reader-mark="leaf" aria-label="苔绿划线" title="苔绿划线"></button>
+          <button type="button" class="reader-select-swatch reader-select-swatch--sand" data-reader-mark="sand" aria-label="沙金划线" title="沙金划线"></button>
+          <button type="button" class="reader-select-swatch reader-select-swatch--ink" data-reader-mark="ink" aria-label="墨色划线" title="墨色划线"></button>
+        </span>
+        <button type="button" data-reader-word="highlight">划线</button>
+        <button type="button" data-reader-word="note">笔记</button>
         <button type="button" data-reader-word="lookup">查词</button>
       </div>
     `;
@@ -1068,6 +1117,14 @@
       wordSubtitle: root.querySelector("#reader-word-subtitle"),
       wordSearchForm: root.querySelector("#reader-word-search"),
       wordInput: root.querySelector("#reader-word-input"),
+      notes: root.querySelector("#reader-notes"),
+      notesList: root.querySelector("#reader-notes-list"),
+      notesSubtitle: root.querySelector("#reader-notes-subtitle"),
+      notesCount: root.querySelector("#reader-notes-count"),
+      notePop: root.querySelector("#reader-note-pop"),
+      noteQuote: root.querySelector("#reader-note-quote"),
+      noteInput: root.querySelector("#reader-note-input"),
+      noteDate: root.querySelector("#reader-note-date"),
       scrim: root.querySelector("#reader-scrim"),
       settings: root.querySelector("#reader-settings"),
       sizeLabel: root.querySelector("#reader-size-label"),
@@ -1364,6 +1421,7 @@
     if (ui.tocSearchInput) ui.tocSearchInput.value = "";
     state.panel = "";
     hideReaderSelectionTool();
+    hideNotePopover();
     updateNoteReturnUI();
     setBilingualButton();
     applyModeUI();
@@ -1404,6 +1462,7 @@
     await loadChapter(state.chapterIndex, { scrollRatio: clamp(Number(book.readerScroll) || 0, 0, 1), initial: true });
     persistPosition();
     updateBookHeader();
+    renderReaderNotesList();
     startReadingSession();
   }
 
@@ -1819,6 +1878,7 @@
     ui.pageViewport = ui.doc.querySelector("#reader-page-viewport");
     ui.pageFlow = ui.doc.querySelector("#reader-page-flow");
     ui.pageFolio = ui.doc.querySelector("#reader-page-folio");
+    applyChapterHighlights();
     applyModeUI();
     updatePageStatus();
     bindPageViewport();
@@ -1909,6 +1969,7 @@
 
     ui.doc.className = `reader-doc${state.bilingual ? " reader-doc--bilingual" : ""}`;
     ui.doc.innerHTML = `${chapterHead}${state.bilingual ? `<div class="reader-bilingual-body">${bodyMarkup}</div>` : bodyMarkup}${chapterFooter}`;
+    applyChapterHighlights();
     applyModeUI();
     updateBookHeader();
     if (state.bilingual) {
@@ -2492,10 +2553,13 @@
     ui.scrim.classList.add("is-open");
     ui.toc.classList.toggle("is-open", panel === "toc");
     ui.word.classList.toggle("is-open", panel === "word");
+    ui.notes?.classList.toggle("is-open", panel === "notes");
     ui.toc.setAttribute("aria-hidden", String(panel !== "toc"));
     ui.word.setAttribute("aria-hidden", String(panel !== "word"));
+    ui.notes?.setAttribute("aria-hidden", String(panel !== "notes"));
     ui.settings.hidden = true;
     if (panel !== "word") state.wordLookupToken += 1;
+    if (panel === "notes") renderReaderNotesList();
     if (panel === "toc") {
       if (ui.tocSearchInput) ui.tocSearchInput.value = state.searchQuery;
       renderToc();
@@ -2521,8 +2585,11 @@
     ui.scrim?.classList.remove("is-open");
     ui.toc?.classList.remove("is-open");
     ui.word?.classList.remove("is-open");
+    ui.notes?.classList.remove("is-open");
     if (ui.toc) ui.toc.setAttribute("aria-hidden", "true");
     if (ui.word) ui.word.setAttribute("aria-hidden", "true");
+    if (ui.notes) ui.notes.setAttribute("aria-hidden", "true");
+    hideNotePopover();
     if (ui.settings) ui.settings.hidden = true;
     state.wordLookupToken += 1;
   }
@@ -2563,49 +2630,140 @@
     if (!ui.selectTool) return;
     ui.selectTool.hidden = true;
     ui.selectTool.classList.remove("is-below");
+    state.selection = null;
     state.selectionWord = "";
     state.selectionContext = "";
   }
 
-  function showReaderSelectionTool(word, context, rect) {
+  function selectionLabel(text) {
+    return text.length > 24 ? `${text.slice(0, 24)}…` : text;
+  }
+
+  function showReaderSelectionTool({ text, segments, rect, word, context }) {
     if (!ui.selectTool) return;
-    state.selectionWord = word;
-    state.selectionContext = context;
-    ui.selectTool.querySelector(".reader-select-word").textContent = word;
+    state.selection = {
+      text,
+      segments,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+      },
+    };
+    state.selectionWord = word || "";
+    state.selectionContext = context || "";
+    const label = ui.selectTool.querySelector(".reader-select-word");
+    if (label) label.textContent = selectionLabel(text);
+    const count = ui.selectTool.querySelector("#reader-select-count");
+    if (count) {
+      count.hidden = text.length <= 24;
+      count.textContent = text.length > 24 ? `${text.length} 字` : "";
+    }
+    const lookupButton = ui.selectTool.querySelector('[data-reader-word="lookup"]');
+    if (lookupButton) {
+      lookupButton.disabled = !word;
+      lookupButton.title = word ? "查词" : "选中一个词再查";
+    }
     ui.selectTool.hidden = false;
     ui.selectTool.classList.remove("is-below");
     const width = ui.selectTool.offsetWidth;
     const height = ui.selectTool.offsetHeight;
-    const center = rect.left + rect.width / 2;
-    const left = clamp(center, 18 + width / 2, window.innerWidth - 18 - width / 2);
+    const center = clamp(rect.left + rect.width / 2, 0, window.innerWidth);
+    const left = clamp(center, 12 + width / 2, window.innerWidth - 12 - width / 2);
     const above = rect.top > height + 20;
     ui.selectTool.style.left = `${left}px`;
     ui.selectTool.style.top = above ? `${rect.top - 7}px` : `${rect.bottom + 8}px`;
     if (!above) ui.selectTool.classList.add("is-below");
   }
 
+  function findQuoteStart(haystack, quote, near = 0) {
+    if (!haystack || !quote) return -1;
+    let best = -1;
+    let bestDistance = Infinity;
+    let from = 0;
+    let index = haystack.indexOf(quote, from);
+    while (index >= 0) {
+      const distance = Math.abs(index - near);
+      if (distance < bestDistance) {
+        best = index;
+        bestDistance = distance;
+      }
+      from = index + 1;
+      index = haystack.indexOf(quote, from);
+    }
+    return best;
+  }
+
+  function captureSelectionSegments(range) {
+    if (!ui.doc) return [];
+    const chapter = state.chapters[state.chapterIndex];
+    const segments = [];
+    const blocks = Array.from(ui.doc.querySelectorAll("[data-reader-block]"));
+    for (const element of blocks) {
+      if (!range.intersectsNode(element)) continue;
+      const blockIndex = Number(element.dataset.readerBlock);
+      if (!Number.isInteger(blockIndex)) continue;
+      const textRoot = element.classList.contains("reader-bilingual-row")
+        ? element.querySelector(".reader-source-text")
+        : element;
+      if (!textRoot || !range.intersectsNode(textRoot)) continue;
+      const sub = range.cloneRange();
+      if (!textRoot.contains(sub.startContainer)) sub.setStart(textRoot, 0);
+      if (!textRoot.contains(sub.endContainer)) sub.setEnd(textRoot, textRoot.childNodes.length);
+      const text = normalizeText(sub.toString());
+      if (!text) continue;
+      const blockText = normalizeText(chapter?.blocks?.[blockIndex]?.text || textRoot.textContent);
+      let near = 0;
+      try {
+        const before = document.createRange();
+        before.selectNodeContents(textRoot);
+        before.setEnd(sub.startContainer, sub.startOffset);
+        near = normalizeText(before.toString()).length;
+      } catch {
+        near = 0;
+      }
+      const start = findQuoteStart(blockText, text, near);
+      segments.push({ blockIndex, text, start: start >= 0 ? start : 0, range: sub });
+    }
+    return segments;
+  }
+
   function handleReaderSelection(event) {
     if (!state.isOpen || state.panel) return;
-    const source = event.target.closest?.(".reader-source-text, .reader-block");
+    const source = event.target.closest?.(".reader-source-text, .reader-block, .reader-highlight");
     if (!source) return;
     window.setTimeout(() => {
       const selection = window.getSelection();
-      if (!selection || selection.isCollapsed) {
+      if (!selection || selection.isCollapsed || !selection.rangeCount) {
         hideReaderSelectionTool();
         return;
       }
-      const raw = selection.toString().replace(/\s+/g, " ").trim();
-      if (!raw || raw.length > WORD_LIMIT) {
-        hideReaderSelectionTool();
-        return;
-      }
-      const word = cleanWord(raw);
-      if (!word) return;
       const range = selection.getRangeAt(0);
-      const rect = range.getBoundingClientRect();
+      const rawText = normalizeText(selection.toString());
+      if (!rawText) {
+        hideReaderSelectionTool();
+        return;
+      }
+      if (rawText.length > MAX_HIGHLIGHT_CHARS) {
+        hideReaderSelectionTool();
+        app.showToast("选中的内容有点长", `一次最多划 ${formatNumber(MAX_HIGHLIGHT_CHARS)} 字，可以分成几段来收。`, { icon: "quote" });
+        return;
+      }
+      const segments = captureSelectionSegments(range);
+      if (!segments.length) {
+        hideReaderSelectionTool();
+        return;
+      }
+      const rects = range.getClientRects();
+      const rect = rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
       if (!rect || (!rect.width && !rect.height)) return;
-      const context = contextAroundTerm(source.textContent || "", word);
-      showReaderSelectionTool(word, context, rect);
+      const text = normalizeText(segments.map((segment) => segment.text).join(" "));
+      const word = rawText.length <= WORD_LIMIT ? cleanWord(rawText) : "";
+      const context = word ? contextAroundTerm(source.textContent || "", word) : "";
+      showReaderSelectionTool({ text, segments, rect, word, context });
     }, 0);
   }
 
@@ -2674,6 +2832,347 @@
     } catch {
       // Selection cleanup is optional.
     }
+  }
+
+  /* ---------- Highlights, notes & the excerpt drawer ---------- */
+
+  function cssEscape(value) {
+    const text = String(value || "");
+    if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(text);
+    return text.replace(/["\\]/g, "\\$&");
+  }
+
+  function highlightMarks(highlightId) {
+    if (!ui.doc) return [];
+    return Array.from(ui.doc.querySelectorAll(`mark[data-highlight-id="${cssEscape(highlightId)}"]`));
+  }
+
+  function buildBlockTextMap(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const positions = [];
+    let text = "";
+    let pendingSpace = null;
+    let started = false;
+    let node = walker.nextNode();
+    while (node) {
+      const value = node.nodeValue || "";
+      for (let index = 0; index < value.length; index += 1) {
+        const character = value[index];
+        if (/\s/.test(character)) {
+          pendingSpace = { node, offset: index };
+          continue;
+        }
+        if (pendingSpace && started) {
+          text += " ";
+          positions.push(pendingSpace);
+        }
+        pendingSpace = null;
+        text += character;
+        positions.push({ node, offset: index });
+        started = true;
+      }
+      node = walker.nextNode();
+    }
+    return { text, positions };
+  }
+
+  function rangeFromOffsets(root, start, end) {
+    const map = buildBlockTextMap(root);
+    if (start < 0 || end <= start || end > map.positions.length) return null;
+    const startPosition = map.positions[start];
+    const endPosition = map.positions[end - 1];
+    if (!startPosition || !endPosition) return null;
+    try {
+      const range = document.createRange();
+      range.setStart(startPosition.node, startPosition.offset);
+      range.setEnd(endPosition.node, endPosition.offset + 1);
+      return range;
+    } catch {
+      return null;
+    }
+  }
+
+  function wrapReaderRange(root, range, highlight) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const parts = [];
+    let node = walker.nextNode();
+    while (node) {
+      if (range.intersectsNode(node)) {
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : node.nodeValue.length;
+        if (end > start) parts.push({ node, start, end });
+      }
+      node = walker.nextNode();
+    }
+    parts.forEach(({ node: textNode, start, end }) => {
+      if (!textNode.parentNode) return;
+      if (end < textNode.nodeValue.length) textNode.splitText(end);
+      const middle = start > 0 ? textNode.splitText(start) : textNode;
+      const mark = document.createElement("mark");
+      mark.className = `reader-highlight reader-highlight--${highlight.color}${highlight.note ? " has-note" : ""}`;
+      mark.dataset.highlightId = highlight.id;
+      mark.title = highlight.note ? "这条摘录有笔记" : "查看或编辑摘录";
+      middle.parentNode.insertBefore(mark, middle);
+      mark.appendChild(middle);
+    });
+  }
+
+  function applyHighlightSegment(highlight, segment) {
+    if (!ui.doc) return;
+    const element = ui.doc.querySelector(`[data-reader-block="${Number(segment.blockIndex)}"]`);
+    if (!element) return;
+    const root = element.classList.contains("reader-bilingual-row")
+      ? element.querySelector(".reader-source-text")
+      : element;
+    if (!root) return;
+    const map = buildBlockTextMap(root);
+    const quote = String(segment.text || "");
+    if (!quote) return;
+    let start = Number(segment.start) || 0;
+    if (map.text.slice(start, start + quote.length) !== quote) {
+      start = findQuoteStart(map.text, quote, start);
+    }
+    if (start < 0) return;
+    const range = rangeFromOffsets(root, start, start + quote.length);
+    if (!range) return;
+    wrapReaderRange(root, range, highlight);
+  }
+
+  function applyChapterHighlights() {
+    const book = currentBook();
+    if (!book || !ui.doc || typeof app.getHighlights !== "function") return;
+    app.getHighlights()
+      .filter((highlight) => highlight.bookId === book.id && highlight.chapterIndex === state.chapterIndex)
+      .forEach((highlight) => {
+        (highlight.segments || []).forEach((segment) => applyHighlightSegment(highlight, segment));
+      });
+  }
+
+  function createHighlightFromSelection(color = "leaf", { openEditor = false } = {}) {
+    const selection = state.selection;
+    const book = currentBook();
+    if (!selection || !book) return null;
+    const safeColor = HIGHLIGHT_COLORS.includes(color) ? color : "leaf";
+    const anchor = { ...selection.rect };
+    const highlight = app.addHighlight({
+      bookId: book.id,
+      bookTitle: book.title,
+      bookAuthor: book.author,
+      chapterIndex: state.chapterIndex,
+      chapterTitle: state.chapters[state.chapterIndex]?.title || "",
+      segments: selection.segments.map((segment) => ({
+        blockIndex: segment.blockIndex,
+        start: segment.start,
+        text: segment.text,
+      })),
+      text: selection.segments.map((segment) => segment.text).join("\n\n"),
+      color: safeColor,
+      note: "",
+    });
+    if (!highlight) {
+      app.showToast("没有划上", "这段文字暂时无法定位，可以刷新后再试。", { icon: "info" });
+      return null;
+    }
+    state.lastHighlightColor = safeColor;
+    selection.segments.forEach((segment) => {
+      if (!segment.range) return;
+      const element = ui.doc?.querySelector(`[data-reader-block="${segment.blockIndex}"]`);
+      if (!element) return;
+      const root = element.classList.contains("reader-bilingual-row")
+        ? element.querySelector(".reader-source-text")
+        : element;
+      if (root) wrapReaderRange(root, segment.range, highlight);
+    });
+    hideReaderSelectionTool();
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      // Selection cleanup is optional.
+    }
+    renderReaderNotesList();
+    if (openEditor) {
+      openHighlightPopover(highlight.id, anchor);
+    } else {
+      app.showToast("已收进摘录", `《${book.title}》多了${selection.segments.length > 1 ? "一段" : "一条"}摘录。`, {
+        icon: "quote",
+        duration: 2400,
+      });
+    }
+    return highlight;
+  }
+
+  function removeHighlightMarks(highlightId) {
+    highlightMarks(highlightId).forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function refreshHighlightMarks(highlight) {
+    if (!highlight) return;
+    highlightMarks(highlight.id).forEach((mark) => {
+      mark.className = `reader-highlight reader-highlight--${highlight.color}${highlight.note ? " has-note" : ""}`;
+      mark.title = highlight.note ? "这条摘录有笔记" : "查看或编辑摘录";
+    });
+  }
+
+  function updateReaderNotesCount(count) {
+    if (!ui.notesCount) return;
+    ui.notesCount.textContent = count ? String(count) : "";
+    ui.notesCount.hidden = !count;
+  }
+
+  function renderReaderNotesList() {
+    if (!ui.notesList) return;
+    const book = currentBook();
+    const highlights = book && typeof app.getHighlights === "function"
+      ? app.getHighlights().filter((highlight) => highlight.bookId === book.id)
+      : [];
+    updateReaderNotesCount(highlights.length);
+    if (ui.notesSubtitle) {
+      ui.notesSubtitle.textContent = highlights.length
+        ? `${highlights.length} 条摘录 · 来自 ${new Set(highlights.map((highlight) => highlight.chapterIndex)).size} 章`
+        : "选中一段话，点「划线」，它就会收在这里。";
+    }
+    if (!highlights.length) {
+      ui.notesList.innerHTML = `<div class="reader-notes-empty">
+        <span class="reader-notes-empty-glyph">${icon("quote")}</span>
+        <strong>这本书还没有摘录</strong>
+        <span>在正文里选中一段话，点浮出的「划线」。</span>
+      </div>`;
+      return;
+    }
+    const sorted = highlights.slice().sort((a, b) => (
+      a.chapterIndex - b.chapterIndex || String(a.createdAt).localeCompare(String(b.createdAt))
+    ));
+    ui.notesList.innerHTML = sorted.map((highlight) => `<button class="reader-note-row" type="button" data-reader-highlight-open="${escapeHTML(highlight.id)}">
+      <span class="reader-note-row-mark reader-note-row-mark--${highlight.color}" aria-hidden="true"></span>
+      <span class="reader-note-row-body">
+        <span class="reader-note-row-chapter">${escapeHTML(highlight.chapterTitle)}</span>
+        <span class="reader-note-row-quote">${escapeHTML(highlight.text)}</span>
+        ${highlight.note ? `<span class="reader-note-row-note">${escapeHTML(highlight.note)}</span>` : ""}
+      </span>
+    </button>`).join("");
+  }
+
+  function formatNoteDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return `${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+
+  function hideNotePopover() {
+    if (!ui.notePop) return;
+    ui.notePop.hidden = true;
+    ui.notePop.dataset.highlightId = "";
+    state.noteEditorId = "";
+  }
+
+  function positionNotePopover(rect) {
+    if (!ui.notePop) return;
+    const width = ui.notePop.offsetWidth;
+    const height = ui.notePop.offsetHeight;
+    const center = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+    const left = Math.max(12, Math.min(center - width / 2, window.innerWidth - width - 12));
+    let top = rect ? rect.bottom + 10 : 120;
+    if (rect && top + height > window.innerHeight - 14) {
+      top = Math.max(14, rect.top - height - 10);
+    }
+    ui.notePop.style.left = `${left}px`;
+    ui.notePop.style.top = `${top}px`;
+  }
+
+  function openHighlightPopover(highlightId, rect = null) {
+    const highlight = typeof app.getHighlight === "function" ? app.getHighlight(highlightId) : null;
+    if (!highlight || !ui.notePop) return;
+    state.noteEditorId = highlight.id;
+    ui.notePop.dataset.highlightId = highlight.id;
+    ui.notePop.dataset.color = highlight.color;
+    if (ui.noteQuote) ui.noteQuote.textContent = highlight.text;
+    if (ui.noteInput) ui.noteInput.value = highlight.note || "";
+    if (ui.noteDate) ui.noteDate.textContent = formatNoteDate(highlight.createdAt);
+    ui.notePop.querySelectorAll("[data-reader-note-color]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.readerNoteColor === highlight.color);
+    });
+    ui.notePop.hidden = false;
+    positionNotePopover(rect || highlightMarks(highlight.id)[0]?.getBoundingClientRect() || null);
+    window.setTimeout(() => ui.noteInput?.focus({ preventScroll: true }), 60);
+  }
+
+  function saveNotePopover() {
+    const highlightId = ui.notePop?.dataset.highlightId;
+    if (!highlightId) return;
+    const note = ui.noteInput?.value.trim() || "";
+    const color = ui.notePop.dataset.color || "leaf";
+    const updated = app.updateHighlight(highlightId, { note, color });
+    hideNotePopover();
+    if (updated) {
+      app.showToast(note ? "笔记已保存" : "摘录已保存", note ? "这句话旁边多了一行你的话。" : "这条摘录已经更新。", { icon: "check" });
+    }
+    renderReaderNotesList();
+  }
+
+  function deleteNoteFromPopover() {
+    const highlightId = ui.notePop?.dataset.highlightId;
+    if (!highlightId) return;
+    if (!window.confirm("删除这条摘录吗？")) return;
+    app.deleteHighlight(highlightId);
+    hideNotePopover();
+    renderReaderNotesList();
+    app.showToast("摘录已删除", "这句话已经离开摘录。", { icon: "trash" });
+  }
+
+  function setNoteColor(color) {
+    if (!HIGHLIGHT_COLORS.includes(color) || !ui.notePop) return;
+    const highlightId = ui.notePop.dataset.highlightId;
+    ui.notePop.dataset.color = color;
+    ui.notePop.querySelectorAll("[data-reader-note-color]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.readerNoteColor === color);
+    });
+    if (highlightId) {
+      const updated = app.updateHighlight(highlightId, { color });
+      if (updated) refreshHighlightMarks(updated);
+    }
+  }
+
+  async function jumpToHighlight(highlight) {
+    if (!highlight) return;
+    closeReaderPanels();
+    if (state.chapterIndex !== highlight.chapterIndex) {
+      await loadChapter(highlight.chapterIndex, { scrollRatio: 0 });
+    }
+    if (isPagedMode()) await waitForPageReady();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const mark = highlightMarks(highlight.id)[0];
+    if (!mark) {
+      app.showToast("这条摘录暂时定位不到", "书里的文字可能已经变化，先看看摘录本身。", { icon: "info" });
+      return;
+    }
+    if (isPagedMode() && ui.pageViewport) {
+      const flowRect = ui.pageFlow.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      const offset = Math.max(0, markRect.left - flowRect.left);
+      const page = Math.floor((offset + 6) / Math.max(1, state.pageWidth + state.pageGap));
+      goToPage(clamp(page, 0, state.pageCount - 1), { animate: false });
+    } else {
+      mark.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    mark.classList.add("is-flashing");
+    window.setTimeout(() => mark.classList.remove("is-flashing"), 2400);
+    window.setTimeout(() => openHighlightPopover(highlight.id, mark.getBoundingClientRect()), 300);
+  }
+
+  async function openHighlight(highlightId) {
+    const highlight = typeof app.getHighlight === "function" ? app.getHighlight(highlightId) : null;
+    if (!highlight) return;
+    if (!state.isOpen || state.activeBookId !== highlight.bookId) {
+      await openReader(highlight.bookId);
+    }
+    if (!state.isOpen || state.activeBookId !== highlight.bookId) return;
+    await jumpToHighlight(app.getHighlight(highlightId) || highlight);
   }
 
   function isEnglishWord(word) {
@@ -2784,7 +3283,7 @@
 
   function readerFocusableElements() {
     if (!ui.layer) return [];
-    return Array.from(ui.layer.querySelectorAll("button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex='-1'])"))
+    return Array.from(ui.layer.querySelectorAll("button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex='-1'])"))
       .filter((element) => {
         if (!element.getClientRects().length) return false;
         const hiddenDrawer = element.closest(".reader-drawer");
@@ -2807,6 +3306,11 @@
     }
     if (event.key === "Escape") {
       if (state.importing) return;
+      if (ui.notePop && !ui.notePop.hidden) {
+        event.preventDefault();
+        hideNotePopover();
+        return;
+      }
       if (state.panel) {
         event.preventDefault();
         closeReaderPanels();
@@ -2896,6 +3400,40 @@
 
   function handleReaderClick(event) {
     if (!ui.layer) return;
+
+    const noteAction = event.target.closest("[data-reader-note]")?.dataset.readerNote;
+    if (noteAction) {
+      if (noteAction === "close") hideNotePopover();
+      else if (noteAction === "save") saveNotePopover();
+      else if (noteAction === "delete") deleteNoteFromPopover();
+      return;
+    }
+
+    const noteColor = event.target.closest("[data-reader-note-color]")?.dataset.readerNoteColor;
+    if (noteColor) {
+      setNoteColor(noteColor);
+      return;
+    }
+
+    const mark = event.target.closest(".reader-highlight");
+    if (mark && !event.target.closest("[data-reader-link]")) {
+      const selection = window.getSelection();
+      if (!selection || selection.isCollapsed) {
+        event.preventDefault();
+        openHighlightPopover(mark.dataset.highlightId, mark.getBoundingClientRect());
+        return;
+      }
+    }
+
+    const highlightOpen = event.target.closest("[data-reader-highlight-open]");
+    if (highlightOpen) {
+      const highlight = typeof app.getHighlight === "function"
+        ? app.getHighlight(highlightOpen.dataset.readerHighlightOpen)
+        : null;
+      if (highlight) jumpToHighlight(highlight);
+      return;
+    }
+
     const action = event.target.closest("[data-reader-action]")?.dataset.readerAction;
     if (action) {
       switch (action) {
@@ -2905,6 +3443,16 @@
         case "toc":
           toggleToc();
           return;
+        case "notes":
+          if (state.panel === "notes") closeReaderPanels();
+          else openPanel("notes");
+          return;
+        case "all-notes": {
+          const bookId = state.activeBookId;
+          closeReader();
+          app.openNotesView(bookId);
+          return;
+        }
         case "search-book":
           openBookSearch();
           return;
@@ -3038,13 +3586,31 @@
   function bindReaderEvents() {
     ui.layer?.addEventListener("click", handleReaderClick);
     ui.selectTool?.addEventListener("click", (event) => {
-      if (event.target.closest("[data-reader-word]") && state.selectionWord) {
+      const markButton = event.target.closest("[data-reader-mark]");
+      if (markButton) {
+        createHighlightFromSelection(markButton.dataset.readerMark);
+        return;
+      }
+      const wordButton = event.target.closest("[data-reader-word]");
+      if (!wordButton) return;
+      const wordAction = wordButton.dataset.readerWord;
+      if (wordAction === "highlight") {
+        createHighlightFromSelection(state.lastHighlightColor);
+      } else if (wordAction === "note") {
+        createHighlightFromSelection(state.lastHighlightColor, { openEditor: true });
+      } else if (wordAction === "lookup" && state.selectionWord) {
         openWordPanel(state.selectionWord, state.selectionContext);
       }
     });
     ui.wordSearchForm?.addEventListener("submit", (event) => {
       event.preventDefault();
       lookupFromWordInput();
+    });
+    ui.noteInput?.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        saveNotePopover();
+      }
     });
     ui.pageForm?.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -3073,6 +3639,11 @@
     ui.layer?.addEventListener("mousedown", (event) => {
       if (!event.target.closest("#reader-select-tool")) hideReaderSelectionTool();
     });
+    document.addEventListener("mousedown", (event) => {
+      if (!ui.notePop || ui.notePop.hidden) return;
+      if (event.target.closest("#reader-note-pop") || event.target.closest(".reader-highlight")) return;
+      hideNotePopover();
+    }, true);
     ui.layer?.addEventListener("mouseup", handleReaderSelection);
     ui.layer?.addEventListener("touchend", (event) => {
       window.setTimeout(() => handleReaderSelection(event), 80);
@@ -3166,6 +3737,19 @@
       clearReaderData().catch(() => {});
     });
 
+    window.addEventListener("shiye:highlights-changed", (event) => {
+      if (!state.isOpen) return;
+      const detail = event.detail || {};
+      const highlightId = detail.highlight?.id || detail.id;
+      if (detail.action === "delete") {
+        removeHighlightMarks(highlightId);
+        if (ui.notePop?.dataset.highlightId === highlightId) hideNotePopover();
+      } else if (detail.action === "update") {
+        refreshHighlightMarks(detail.highlight);
+      }
+      if (detail.action !== "add" || ui.notes?.classList.contains("is-open")) renderReaderNotesList();
+    });
+
     window.addEventListener("pagehide", persistReaderOnPageHide);
     window.addEventListener("pageshow", () => {
       if (state.isOpen) resumeReadingSession();
@@ -3203,6 +3787,7 @@
       close: closeReader,
       importFile,
       clear: clearReaderData,
+      openHighlight,
     };
   }
 
