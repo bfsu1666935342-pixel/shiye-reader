@@ -257,9 +257,17 @@
   /* ---------- EPUB / TXT parsing ---------- */
 
   function parseMarkup(text, type = "application/xml") {
-    const doc = new DOMParser().parseFromString(String(text || ""), type);
+    const source = String(text || "");
+    const doc = new DOMParser().parseFromString(source, type);
     if (type.includes("xml") && doc.querySelector("parsererror")) {
-      return new DOMParser().parseFromString(String(text || ""), "text/html");
+      // Some XHTML documents use self-closing <script /> or <style /> tags.
+      // The HTML parser treats those as open tags and swallows the body, so
+      // close them explicitly when the XML parser has to fall back.
+      const htmlSource = source.replace(
+        /<(script|style|title|textarea|xmp|iframe|noembed|noframes)\b([^>]*?)\/>/gi,
+        "<$1$2></$1>",
+      );
+      return new DOMParser().parseFromString(htmlSource, "text/html");
     }
     return doc;
   }
@@ -389,7 +397,7 @@
 
   function extractBlocks(doc, basePath = "") {
     doc.querySelectorAll("script, style, noscript, svg, iframe, object, embed, form, input, button, select, textarea, nav").forEach((node) => node.remove());
-    const body = doc.body || doc.documentElement;
+    const body = doc.body || firstByLocalName(doc, "body") || doc.documentElement;
     if (!body) return { blocks: [], links: [] };
     const selector = "h1,h2,h3,h4,h5,h6,p,blockquote,li,pre";
     const elements = Array.from(body.querySelectorAll(selector)).filter((element) => {
@@ -466,7 +474,7 @@
         const entry = zipFile(zip, navItem.path);
         if (entry) {
           const html = await entry.async("string");
-          const doc = new DOMParser().parseFromString(html, "text/html");
+          const doc = parseMarkup(html, "application/xhtml+xml");
           const navs = Array.from(doc.querySelectorAll("nav"));
           const tocNav = navs.find((nav) => {
             const type = nav.getAttribute("epub:type") || nav.getAttribute("role") || nav.getAttribute("type") || "";
@@ -637,7 +645,7 @@
       } catch {
         continue;
       }
-      const doc = new DOMParser().parseFromString(html, "text/html");
+      const doc = parseMarkup(html, "application/xhtml+xml");
       const extracted = extractBlocks(doc, item.path);
       let blocks = splitOversizedBlocks(extracted.blocks);
       if (!blocks.length) continue;
@@ -703,7 +711,7 @@
         } catch {
           continue;
         }
-        const doc = new DOMParser().parseFromString(html, "text/html");
+        const doc = parseMarkup(html, "application/xhtml+xml");
         const extracted = extractBlocks(doc, filePath);
         let blocks = splitOversizedBlocks(extracted.blocks);
         if (!blocks.length) continue;
